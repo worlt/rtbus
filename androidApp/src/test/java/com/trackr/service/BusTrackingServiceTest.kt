@@ -1,0 +1,620 @@
+package com.trackr.service
+
+import android.app.Application
+import android.app.NotificationManager
+import android.content.pm.ServiceInfo
+import android.os.Looper
+import android.os.SystemClock
+import androidx.test.core.app.ApplicationProvider
+import com.trackr.TrackrApp
+import com.trackr.core.data.repository.TrackingRepository
+import com.trackr.core.domain.platform.Announcer
+import com.trackr.core.model.BusLineDetail
+import com.trackr.core.model.BusLineDirection
+import com.trackr.core.model.BusStop
+import com.trackr.core.model.CandidateLine
+import com.trackr.core.model.LegPhase
+import com.trackr.core.model.LiveBus
+import com.trackr.core.model.NearbyStop
+import com.trackr.core.model.NearbyStopLineStatus
+import com.trackr.core.model.TrackingTarget
+import com.trackr.core.model.WatchLine
+import com.trackr.core.model.TransitGroup
+import com.trackr.core.model.TransitLeg
+import com.trackr.core.model.UserFix
+import com.trackr.core.testing.FakeAnnouncer
+import com.trackr.data.repository.FakeTransitRepository
+import com.trackr.data.repository.ITransitRepository
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.koin.core.context.GlobalContext
+import org.koin.core.context.loadKoinModules
+import org.koin.dsl.module
+import org.robolectric.Robolectric
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.android.controller.ServiceController
+import java.time.Duration
+
+/**
+ * 追踪服务（Robolectric，SDK 34）：前台服务类型、定位开关、会话结束时停服务。
+ * 实时数据用 [FakeTransitRepository]，会话用 App 里真实的 [TrackingRepository]；不提供设备定位。
+ */
+@RunWith(RobolectricTestRunner::class)
+class BusTrackingServiceTest {
+
+    private lateinit var app: TrackrApp
+    private lateinit var transit: FakeTransitRepository
+    private val trackingRepository: TrackingRepository get() = GlobalContext.get().get()
+    private val notificationManager: NotificationManager
+        get() = app.getSystemService(Application.NOTIFICATION_SERVICE) as NotificationManager
+
+    @Before
+    fun setup() {
+        app = ApplicationProvider.getApplicationContext()
+        transit = FakeTransitRepository()
+        loadKoinModules(
+            module {
+                single<ITransitRepository> { transit }
+            }
+        )
+    }
+
+    // ---------------------------------------------------------------- 样例数据
+
+    private fun lineDetail(lineId: String, buses: List<LiveBus>) = BusLineDetail(
+        line = BusLineDirection(
+            lineId = lineId,
+            name = "59路",
+            lineNo = "59",
+            direction = 0,
+            startStop = "始发",
+            endStop = "终点",
+            firstTime = "06:00",
+            lastTime = "22:00"
+        ),
+        stops = (1..10).map { BusStop(stopId = "s$it", name = "站$it", order = it, wgsLat = 25.0 + it * 0.001, wgsLng = 119.0) },
+        buses = buses
+    )
+
+    private fun routeTarget() = TrackingTarget.Route(
+        group = TransitGroup(
+            id = "g1",
+            name = "上班",
+            legs = listOf(
+                TransitLeg(
+                    legIndex = 0,
+                    fromStopName = "站3",
+                    toStopName = "站7",
+                    toStopId = "s7",
+                    candidateLines = listOf(
+                        CandidateLine(cityId = "034", lineId = "L59", lineName = "59路", fromStopOrder = 3, toStopOrder = 7)
+                    )
+                )
+            )
+        )
+    )
+
+    private fun singleTarget() = TrackingTarget.SingleLine(
+        cityId = "034",
+        lineId = "L59",
+        lineName = "59路",
+        targetStopId = "s7",
+        targetStopName = "站7",
+        targetOrder = 7,
+        totalStops = 10
+    )
+
+    private fun startService(sessionId: String): ServiceController<BusTrackingService> =
+        Robolectric.buildService(BusTrackingService::class.java, BusTrackingService.startIntent(app, sessionId))
+            .create()
+            .startCommand(0, 1)
+
+    /** 主线程消息跑完，等 IO 线程的网络回调回到主线程 */
+    private fun waitUntil(message: String, condition: () -> Boolean) {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (true) {
+            shadowOf(Looper.getMainLooper()).idle()
+            if (condition()) return
+            if (System.currentTimeMillis() > deadline) fail("等待超时：$message")
+            Thread.sleep(20)
+        }
+    }
+
+    // ---------------------------------------------------------------- 用例
+
+    /**
+     * #28：结束追踪以后，这一项留下的到站提醒也要跟着消失，不能继续挂在通知栏和锁屏上等用户手动点掉。
+     */
+
+    @Test
+    fun pinnedBus_arrives_speaksAlertWhenVoiceOn_andFinishes() {
+        val announcer = FakeAnnouncer()
+        loadKoinModules(module { single<Announcer> { announcer } })
+        transit.settings.setVoiceAlerts(true)
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail(
+                "L59",
+                listOf(
+                    // 前车先到站：不是指定的那辆，不提醒
+                    LiveBus(busId = "ahead", plateOrFleetNo = "闽B1", order = 7, segmentProgress = 1f, isArrived = true),
+                    LiveBus(busId = "mine", plateOrFleetNo = "闽B2", order = 8, segmentProgress = 0.2f)
+                )
+            )
+        )
+        val session = requireNotNull(
+            trackingRepository.start(singleTarget().copy(pinnedBusId = "mine", pinnedPlate = "闽B2"))
+        )
+        val service = startService(session.sessionId).get()
+
+        waitUntil("念出到站提醒") { announcer.spoken.isNotEmpty() }
+        assertEquals("59路，车牌闽B2 已到达站7，请下车", announcer.spoken.single())
+        waitUntil("指定的车开过下车站后追踪结束") { shadowOf(service).isStoppedBySelf }
+    }
+
+    @Test
+    fun silentPinnedArrival_survivesLastSessionShutdownAndServiceDestruction() =
+        assertFinalPinnedArrival(vibrationEnabled = true)
+
+    @Test
+    fun silentPinnedArrival_withVibrationOff_stillKeepsFinalNotificationWithoutVibrating() =
+        assertFinalPinnedArrival(vibrationEnabled = false)
+
+    private fun assertFinalPinnedArrival(vibrationEnabled: Boolean) {
+        val audio = app.getSystemService(Application.AUDIO_SERVICE) as android.media.AudioManager
+        audio.ringerMode = android.media.AudioManager.RINGER_MODE_SILENT
+        val vibrator = app.getSystemService(Application.VIBRATOR_SERVICE) as android.os.Vibrator
+        shadowOf(vibrator).setHasVibrator(true)
+        transit.settings.setVoiceAlerts(false)
+        transit.settings.setVibrationAlerts(vibrationEnabled)
+        // 两轮之间已越过下车站：状态机本轮同时补发 ARRIVED 并结束最后一份追踪。
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail("L59", listOf(LiveBus(busId = "mine", plateOrFleetNo = "闽B2", order = 8, segmentProgress = 0.2f)))
+        )
+        val session = requireNotNull(trackingRepository.start(
+            singleTarget().copy(pinnedBusId = "mine", pinnedPlate = "闽B2", isOnboard = true)
+        ))
+        val controller = startService(session.sessionId)
+        val service = controller.get()
+        waitUntil("补发到站提醒并结束服务") { shadowOf(service).isStoppedBySelf }
+        assertNull(trackingRepository.sessionById(session.sessionId))
+        controller.destroy()
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val arrival = shadowOf(notificationManager).getNotification(
+            ArrivalAlertNotifier.alertNotificationId(ArrivalAlertNotifier.NOTIFICATION_ID_ARRIVED, session.sessionId)
+        )
+        assertNotNull("结束追踪及销毁服务不能马上取消最终到站通知和它的震动", arrival)
+        assertEquals(5 * 60_000L, arrival.timeoutAfter)
+        assertTrue(arrival.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString().contains("请下车"))
+        val live: LiveProgressNotifier = GlobalContext.get().get()
+        assertNull(shadowOf(notificationManager).getNotification(live.notificationIdOf(session.sessionId)))
+        assertEquals(vibrationEnabled, shadowOf(vibrator).isVibrating)
+        if (vibrationEnabled) assertNavigationVibrationAttributes(vibrator)
+    }
+
+    @Test
+    fun onboardImminentThenStopped_vibrateModeRequestsArrivalAndEndsWithoutPassingStop() {
+        val audio = app.getSystemService(Application.AUDIO_SERVICE) as android.media.AudioManager
+        audio.ringerMode = android.media.AudioManager.RINGER_MODE_VIBRATE
+        val vibrator = app.getSystemService(Application.VIBRATOR_SERVICE) as android.os.Vibrator
+        shadowOf(vibrator).setHasVibrator(true)
+        transit.settings.setVoiceAlerts(false)
+        transit.settings.setVibrationAlerts(true)
+        val alerts: ArrivalAlertNotifier = GlobalContext.get().get()
+        alerts.liveUpdateActiveChecker = { true }
+        transit.realtime.lineDetailResult = Result.success(lineDetail("L59", listOf(
+            LiveBus(busId = "mine", plateOrFleetNo = "test", order = 7, etaSeconds = 30))))
+        val session = requireNotNull(trackingRepository.start(
+            singleTarget().copy(pinnedBusId = "mine", isOnboard = true)))
+        val controller = startService(session.sessionId)
+        val service = controller.get()
+        waitUntil("ETA30只能触发临近") {
+            trackingRepository.sessionById(session.sessionId)?.state?.hasTriggeredApproachingAlert == true
+        }
+        assertFalse(requireNotNull(trackingRepository.sessionById(session.sessionId)).state.hasTriggeredArrivedAlert)
+        assertFalse(shadowOf(service).isStoppedBySelf)
+        vibrator.cancel()
+        transit.realtime.lineDetailResult = Result.success(lineDetail("L59", listOf(
+            LiveBus(busId = "mine", plateOrFleetNo = "test", order = 7, etaSeconds = 0, isArrived = true))))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+        waitUntil("确认停靠即提醒并结束") { shadowOf(service).isStoppedBySelf }
+        assertNull(trackingRepository.sessionById(session.sessionId))
+        controller.destroy()
+        shadowOf(Looper.getMainLooper()).idle()
+        assertTrue(shadowOf(vibrator).isVibrating)
+        assertNavigationVibrationAttributes(vibrator)
+        assertNotNull(shadowOf(notificationManager).getNotification(ArrivalAlertNotifier.alertNotificationId(
+            ArrivalAlertNotifier.NOTIFICATION_ID_ARRIVED, session.sessionId)))
+        assertTrue(ReminderFeedbackLog.report(app).contains("ARRIVED 通知=true 震动=REQUESTED"))
+        assertTrue(ReminderFeedbackLog.report(app).contains("本次追踪已自动结束"))
+    }
+
+    @Test
+    fun silentWaitingBus_approachingThenArrived_eachRequestsFeedback() {
+        val audio = app.getSystemService(Application.AUDIO_SERVICE) as android.media.AudioManager
+        audio.ringerMode = android.media.AudioManager.RINGER_MODE_SILENT
+        val vibrator = app.getSystemService(Application.VIBRATOR_SERVICE) as android.os.Vibrator
+        shadowOf(vibrator).setHasVibrator(true)
+        transit.settings.setVibrationAlerts(true)
+        val alerts: ArrivalAlertNotifier = GlobalContext.get().get()
+        alerts.liveNotificationEnabledProvider = { true }
+        alerts.liveUpdateActiveChecker = { true }
+        transit.realtime.lineDetailResult = Result.success(lineDetail("L59", listOf(
+            LiveBus(busId = "mine", plateOrFleetNo = "闽B2", order = 6, segmentProgress = 0.5f))))
+        val session = requireNotNull(trackingRepository.start(
+            singleTarget().copy(pinnedBusId = "mine", pinnedPlate = "闽B2", isOnboard = false)
+        ))
+        val controller = startService(session.sessionId)
+        waitUntil("先发即将到站提醒") {
+            trackingRepository.sessionById(session.sessionId)?.state?.hasTriggeredApproachingAlert == true
+        }
+        assertTrue(shadowOf(vibrator).isVibrating)
+        val approachingPattern = shadowOf(vibrator).pattern.copyOf()
+        vibrator.cancel()
+        transit.realtime.lineDetailResult = Result.success(lineDetail("L59", listOf(
+            LiveBus(busId = "mine", plateOrFleetNo = "闽B2", order = 7, segmentProgress = 1f, isArrived = true))))
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(10))
+        waitUntil("同一辆车随后发已到站提醒") {
+            trackingRepository.sessionById(session.sessionId)?.state?.hasTriggeredArrivedAlert == true
+        }
+        assertTrue("临近震动结束后，到站要重新请求震动", shadowOf(vibrator).isVibrating)
+        org.junit.Assert.assertArrayEquals(approachingPattern, shadowOf(vibrator).pattern)
+        val arrival = shadowOf(notificationManager).getNotification(
+            ArrivalAlertNotifier.alertNotificationId(ArrivalAlertNotifier.NOTIFICATION_ID_ARRIVED, session.sessionId))
+        assertNotNull(arrival)
+        assertTrue(arrival.extras.getCharSequence(android.app.Notification.EXTRA_TEXT).toString().contains("请上车"))
+        assertFalse(shadowOf(controller.get()).isStoppedBySelf)
+        controller.destroy()
+    }
+
+    @Test
+    fun voiceOff_alertIsNotSpoken() {
+        val announcer = FakeAnnouncer()
+        loadKoinModules(module { single<Announcer> { announcer } })
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail("L59", listOf(LiveBus(busId = "b1", plateOrFleetNo = "闽B1", order = 7, segmentProgress = 1f, isArrived = true)))
+        )
+        val session = requireNotNull(trackingRepository.start(singleTarget()))
+        startService(session.sessionId).get()
+        waitUntil("轮询过一轮") { trackingRepository.sessionById(session.sessionId)?.state?.hasTriggeredArrivedAlert == true }
+
+        assertTrue(announcer.spoken.isEmpty())
+    }
+
+    @Test
+    fun staleStartRequest_entersForegroundThenStops() {
+        val session = requireNotNull(trackingRepository.start(singleTarget()))
+        // 启动请求还没到，用户又点了结束
+        trackingRepository.stop()
+        val service = startService(session.sessionId).get()
+
+        assertTrue(shadowOf(service).isStoppedBySelf)
+        assertTrue(shadowOf(service).isForegroundStopped)
+    }
+
+    private fun watchTarget() = TrackingTarget.WatchTogether(
+        cityId = "034",
+        stopId = "s5",
+        stopName = "站5",
+        lines = listOf(
+            WatchLine(lineId = "L59", lineName = "59路", stopOrder = 5),
+            WatchLine(lineId = "L60", lineName = "60路", stopOrder = 5),
+            WatchLine(lineId = "L61", lineName = "61路", stopOrder = 5)
+        )
+    )
+
+    private fun stopStatus(lineId: String, buses: List<LiveBus>) = NearbyStopLineStatus(
+        line = BusLineDirection(lineId = lineId, name = lineId, startStop = "始发", endStop = "终点"),
+        targetOrder = 5,
+        targetStopId = "s5",
+        targetStopName = "站5",
+        approachingBuses = buses
+    )
+
+    private fun stopWithLines() = NearbyStop(
+        stopId = "s5",
+        name = "站5",
+        wgsLat = 25.005,
+        wgsLng = 119.0,
+        lines = listOf(
+            stopStatus("L59", listOf(LiveBus(busId = "b1", plateOrFleetNo = "闽B1", order = 2, etaSeconds = 600))),
+            stopStatus("L60", listOf(LiveBus(busId = "b2", plateOrFleetNo = "闽B2", order = 4, etaSeconds = 120))),
+            stopStatus("L61", listOf(LiveBus(busId = "b3", plateOrFleetNo = "闽B3", order = 3, etaSeconds = 300)))
+        )
+    )
+
+    @Test
+    fun watchTogether_eachLineHasItsOwnNotification_andStopRemovesOnlyThatLine() {
+        transit.realtime.stopDetailResult = Result.success(listOf(stopWithLines()))
+        val session = requireNotNull(trackingRepository.start(watchTarget()))
+        startService(session.sessionId).get()
+        waitUntil("三条线都写回") { trackingRepository.session.value?.watchedLines?.size == 3 }
+
+        // 一起等不是合成一条：每条线一条常驻通知，各自有进度
+        val notifier: LiveProgressNotifier = GlobalContext.get().get()
+        val ids = listOf("L59", "L60", "L61").map {
+            notifier.notificationIdOf(LiveProgressNotifier.watchLineKey(session.sessionId, it))
+        }
+        ids.forEach { id ->
+            assertNotNull("每条线一条通知", shadowOf(notificationManager).getNotification(id))
+        }
+        assertNull(
+            "不能又合成一条总通知",
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(session.sessionId))
+        )
+        // 每条通知写的是自己那条线
+        assertEquals(
+            "59路",
+            requireNotNull(shadowOf(notificationManager).getNotification(ids[0]))
+                .extras.getCharSequence("android.title").toString().substringBefore(" "),
+        )
+
+        // 点 59 路那条的「结束」：只去掉这条线，另外两条的通知还在
+        val n59 = requireNotNull(shadowOf(notificationManager).getNotification(ids[0]))
+        val stopButton = n59.actions.first { it.title.toString().contains("结束") }
+        app.sendBroadcast(shadowOf(stopButton.actionIntent).savedIntent)
+
+        waitUntil("59 路被去掉") {
+            trackingRepository.session.value?.watchedLines?.none { it.line.lineId == "L59" } == true
+        }
+        waitUntil("59 路通知撤掉") { shadowOf(notificationManager).getNotification(ids[0]) == null }
+        assertNotNull(shadowOf(notificationManager).getNotification(ids[1]))
+        assertNotNull(shadowOf(notificationManager).getNotification(ids[2]))
+        assertEquals(listOf("L60", "L61"), trackingRepository.session.value?.watchedLines?.map { it.line.lineId })
+    }
+
+    @Test
+    fun watchTogether_stoppingForegroundLinesOneByOne_removesEveryNotification() {
+        transit.realtime.stopDetailResult = Result.success(listOf(stopWithLines()))
+        val session = requireNotNull(trackingRepository.start(watchTarget()))
+        val service = startService(session.sessionId).get()
+        waitUntil("最快的 60 路排在第一条") {
+            trackingRepository.session.value?.watchedLines?.firstOrNull()?.line?.lineId == "L60"
+        }
+
+        val notifier: LiveProgressNotifier = GlobalContext.get().get()
+        listOf("L60", "L61", "L59").forEachIndexed { index, lineId ->
+            val id = notifier.notificationIdOf(LiveProgressNotifier.watchLineKey(session.sessionId, lineId))
+            assertEquals(id, shadowOf(service).lastForegroundNotificationId)
+            val notification = requireNotNull(shadowOf(notificationManager).getNotification(id))
+            notification.actions.first { it.title.toString().contains("结束") }.actionIntent.send()
+            waitUntil("$lineId 的通知撤掉") { shadowOf(notificationManager).getNotification(id) == null }
+            assertEquals(2 - index, trackingRepository.session.value?.watchedLines?.size ?: 0)
+            if (index < 2) assertFalse(shadowOf(service).isStoppedBySelf)
+        }
+        waitUntil("最后一条结束后服务停下") { shadowOf(service).isStoppedBySelf }
+        assertTrue(notificationManager.activeNotifications.none {
+            it.notification.channelId == LiveProgressNotifier.CHANNEL_ID_LIVE_PROGRESS
+        })
+    }
+
+    @Test
+    fun watchTogether_afterBoarding_pollsOnlyThatLine() {
+        transit.realtime.stopDetailResult = Result.success(listOf(stopWithLines()))
+        transit.realtime.lineDetailsMap["L60"] = lineDetail(
+            "L60",
+            listOf(LiveBus(busId = "b2", plateOrFleetNo = "闽B2", order = 6, segmentProgress = 0.2f, wgsLat = 25.006, wgsLng = 119.0))
+        )
+        val session = requireNotNull(trackingRepository.start(watchTarget()))
+        startService(session.sessionId).get()
+        waitUntil("第一次轮询写回仓库") { trackingRepository.legState.value.currentBusId == "b2" }
+
+        // 通知「我上车了」：没有车在站，按排第一的 60 路上车，先不锁车；服务马上只请求 60 路
+        trackingRepository.confirmBoarded()
+        waitUntil("上车后按 60 路轮询并补锁") { trackingRepository.legState.value.lockedBusId == "b2" }
+
+        val riding = trackingRepository.legState.value
+        assertEquals(LegPhase.ON_BOARD, riding.legPhase)
+        assertEquals("L60", riding.lineId)
+        assertEquals(10, riding.targetOrder) // 没有下车站：目标是终点站
+        assertEquals(listOf("L60"), transit.realtime.lineDetailCalls)
+        assertEquals(1, transit.realtime.stopDetailCallCount)
+    }
+
+    // ---------------------------------------------------------------- 起步失败（进不了前台）
+
+    @Test
+    fun startFailure_normalSession_endsItAndNotifiesUser() {
+        val session = requireNotNull(trackingRepository.start(singleTarget()))
+        val service = Robolectric.buildService(BusTrackingService::class.java).create().get()
+
+        // start() 已经返回 true，服务却起不来：没人轮询，会话留着只会让界面一直显示「追踪中」
+        service.endStartFailure(session, SecurityException("fgs denied"))
+
+        assertNull("正常会话起不了服务就该结束，不能留在仓库里", trackingRepository.session.value)
+        assertFalse(trackingRepository.legState.value.isActive)
+        assertNotNull(
+            "要告诉用户追踪没起来",
+            shadowOf(notificationManager).getNotification(ArrivalAlertNotifier.NOTIFICATION_ID_INTERRUPTED)
+        )
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun startFailure_interruptedSession_keepsItForNextOpen() {
+        // 进程重建读回的中断会话：用户还没决定要不要继续，不能替他结束。
+        // 仓库里的会话仍是活动状态，所以这里断言的是「没被 stop 掉」。
+        val stored = requireNotNull(trackingRepository.start(singleTarget()))
+        val service = Robolectric.buildService(BusTrackingService::class.java).create().get()
+
+        service.endStartFailure(stored.copy(interrupted = true), SecurityException("fgs denied"))
+
+        assertEquals(
+            "中断会话要留给下次打开 App 再接续，不能在这里结束",
+            stored.sessionId,
+            trackingRepository.session.value?.sessionId
+        )
+        assertNotNull(
+            shadowOf(notificationManager).getNotification(ArrivalAlertNotifier.NOTIFICATION_ID_INTERRUPTED)
+        )
+        assertTrue(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun destroy_endsTrackedSession() {
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail("L59", listOf(LiveBus(busId = "b1", plateOrFleetNo = "闽B1", order = 6, segmentProgress = 0.5f)))
+        )
+        val session = requireNotNull(trackingRepository.start(singleTarget()))
+        val controller = startService(session.sessionId)
+        waitUntil("第一次轮询写回仓库") { trackingRepository.legState.value.currentBusId == "b1" }
+
+        controller.destroy()
+
+        assertNull(trackingRepository.session.value)
+        assertFalse(trackingRepository.legState.value.isActive)
+    }
+
+    @Test
+    fun completedForegroundRoute_keepsFinalAlertAndOtherLineRunning() {
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail("L59", listOf(LiveBus(busId = "b1", plateOrFleetNo = "闽B1", order = 7, segmentProgress = 1f, isArrived = true)))
+        )
+        val first = requireNotNull(trackingRepository.start(singleTarget().copy(lineId = "L71", lineName = "71路")))
+        val service = startService(first.sessionId).get()
+        waitUntil("第一项写回") { trackingRepository.sessionById(first.sessionId)?.state?.currentBusId == "b1" }
+
+        val route = requireNotNull(trackingRepository.start(routeTarget()))
+        trackingRepository.update(route.sessionId, route.generation) {
+            it.copy(state = it.state.copy(legPhase = LegPhase.ON_BOARD, lockedBusId = "b1"))
+        }
+        service.onStartCommand(BusTrackingService.startIntent(app, route.sessionId), 0, 2)
+        waitUntil("路线到终点后自动结束") { trackingRepository.sessionById(route.sessionId) == null }
+
+        val notifier: LiveProgressNotifier = GlobalContext.get().get()
+        waitUntil("前台交回仍在追踪的线路") {
+            shadowOf(service).lastForegroundNotificationId == notifier.notificationIdOf(first.sessionId)
+        }
+        assertNotNull(shadowOf(notificationManager).getNotification(notifier.notificationIdOf(first.sessionId)))
+        assertNull(shadowOf(notificationManager).getNotification(notifier.notificationIdOf(route.sessionId)))
+        assertNotNull(
+            "自然到站结束只撤常驻进度，刚发出的最终到站提醒须保留到自动过期",
+            shadowOf(notificationManager).getNotification(
+                ArrivalAlertNotifier.alertNotificationId(ArrivalAlertNotifier.NOTIFICATION_ID_ARRIVED, route.sessionId)
+            )
+        )
+        assertFalse(shadowOf(service).isStoppedBySelf)
+    }
+
+    @Test
+    fun twoLines_arePolledTogether_eachHasItsOwnNotification() {
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail("L59", listOf(LiveBus(busId = "b1", plateOrFleetNo = "闽B1", order = 6, segmentProgress = 0.5f)))
+        )
+        val first = requireNotNull(trackingRepository.start(singleTarget()))
+        val service = startService(first.sessionId).get()
+        waitUntil("第一项写回") { trackingRepository.sessionById(first.sessionId)?.state?.currentBusId == "b1" }
+
+        // 同一个站再追另一条线：不覆盖前一项，两路各poll各的
+        val second = requireNotNull(
+            trackingRepository.start(singleTarget().copy(lineId = "L71", lineName = "71路"))
+        )
+        waitUntil("第二项写回") { trackingRepository.sessionById(second.sessionId)?.state?.currentBusId == "b1" }
+
+        assertEquals(listOf(first.sessionId, second.sessionId), trackingRepository.sessions.value.map { it.sessionId })
+        val notifier: LiveProgressNotifier = GlobalContext.get().get()
+        assertNotNull(
+            "每项一条常驻通知",
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(first.sessionId))
+        )
+        assertNotNull(
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(second.sessionId))
+        )
+
+        // 应用里结束第一项：只撤它那条通知，第二项还在追、通知也在，服务不退出
+        trackingRepository.stop(first.sessionId)
+        waitUntil("第一项通知撤掉") {
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(first.sessionId)) == null
+        }
+        assertEquals(listOf(second.sessionId), trackingRepository.sessions.value.map { it.sessionId })
+        assertNotNull(
+            "第二项的通知不能跟着消失",
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(second.sessionId))
+        )
+        assertFalse("还有一项在追，服务不能停", shadowOf(service).isStoppedBySelf)
+
+        // 全结束才退出前台，通知一条不剩
+        trackingRepository.stop()
+        waitUntil("服务停下") { shadowOf(service).isStoppedBySelf }
+        assertTrue(shadowOf(service).isForegroundStopped)
+        waitUntil("两条通知都撤掉") {
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(first.sessionId)) == null &&
+                shadowOf(notificationManager).getNotification(notifier.notificationIdOf(second.sessionId)) == null
+        }
+    }
+
+    /** 像真机那样：App 在后台时 startForeground 带 location 类型会被拒绝 */
+    private fun BusTrackingService.rejectLocationLikeBackground(): (Int, android.app.Notification, Int) -> Unit {
+        val real = foregroundStarter
+        foregroundStarter = { id, notification, type ->
+            if (type and ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION != 0) throw SecurityException("后台不能带 location")
+            real(id, notification, type)
+        }
+        return real
+    }
+
+    private val withLocation =
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+
+    private fun notificationText(id: Int, key: String): String? =
+        shadowOf(notificationManager).getNotification(id)?.extras?.getCharSequence(key)?.toString()
+
+    @Test
+    fun stopFromNotification_onlyEndsThatLine() {
+        transit.realtime.lineDetailResult = Result.success(
+            lineDetail("L59", listOf(LiveBus(busId = "b1", plateOrFleetNo = "闽B1", order = 6, segmentProgress = 0.5f)))
+        )
+        val first = requireNotNull(trackingRepository.start(singleTarget()))
+        startService(first.sessionId)
+        waitUntil("第一项写回") { trackingRepository.sessionById(first.sessionId)?.state?.currentBusId == "b1" }
+        val second = requireNotNull(
+            trackingRepository.start(singleTarget().copy(lineId = "L71", lineName = "71路"))
+        )
+        waitUntil("第二项写回") { trackingRepository.sessionById(second.sessionId)?.state?.currentBusId == "b1" }
+
+        val notifier: LiveProgressNotifier = GlobalContext.get().get()
+        val notification = requireNotNull(
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(first.sessionId))
+        )
+        val stopButton = notification.actions.first { it.title.toString().contains("结束") }
+        app.sendBroadcast(shadowOf(stopButton.actionIntent).savedIntent)
+
+        // 只结束点的那一项（以前会一起结束，剩下那条点「结束」又什么都做不了，通知也关不掉）
+        waitUntil("只结束第一项") {
+            trackingRepository.sessions.value.map { it.sessionId } == listOf(second.sessionId)
+        }
+        waitUntil("第一项通知撤掉") {
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(first.sessionId)) == null
+        }
+        assertNotNull(
+            shadowOf(notificationManager).getNotification(notifier.notificationIdOf(second.sessionId))
+        )
+    }
+
+    @Test
+    fun stopFromPreviousNotification_withoutSessionId_onlyEndsPrimary() {
+        val first = requireNotNull(trackingRepository.start(singleTarget()))
+        startService(first.sessionId)
+        val second = requireNotNull(
+            trackingRepository.start(singleTarget().copy(lineId = "L71", lineName = "71路"))
+        )
+        waitUntil("两项都在") { trackingRepository.sessions.value.size == 2 }
+
+        // 升级前发出去的通知按钮不带 sessionId：只作用在主会话，不能把全部追踪停掉
+        app.sendBroadcast(
+            android.content.Intent(app, TrackingActionReceiver::class.java)
+                .setAction(TrackingActionReceiver.ACTION_STOP_TRACKING)
+        )
+        waitUntil("只结束主会话") {
+            trackingRepository.sessions.value.map { it.sessionId } == listOf(second.sessionId)
+        }
+    }
+}

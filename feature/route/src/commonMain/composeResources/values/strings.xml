@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<resources>
+    <string name="route_detail_title">路线详情</string>
+    <string name="route_detail_rename">改名</string>
+    <string name="route_detail_change_group">改分组</string>
+    <string name="route_detail_reverse">生成返程</string>
+    <string name="route_detail_delete">删除这条路线</string>
+    <string name="route_detail_gone">这条路线已经不在了</string>
+    <string name="route_detail_hint_waiting">打勾的线都会一起等，点一下取消勾。点「坐 N 站」那行看线路详情。</string>
+    <string name="route_detail_hint_riding">上车后只追坐上的那辆；到换乘站自动切下一程，也可以在底部手动切。</string>
+    <string name="route_detail_delete_title">删除这条路线？</string>
+    <string name="route_detail_delete_body">「%1$s」删掉后不影响线路和收藏的车。</string>
+    <string name="route_detail_name">路线名称</string>
+    <string name="route_detail_pick_group">放到哪个分组</string>
+    <string name="route_detail_next_leg">下一程</string>
+    <string name="route_detail_leg_tracking">第 %1$s 程 · 追踪中</string>
+    <string name="route_minutes">%1$s 分钟</string>
+    <string name="route_detail_waiting">等车中</string>
+    <string name="route_detail_connecting">正在连接实时公交数据…</string>
+    <string name="route_detail_stops_to">还有 %1$s 站到 %2$s</string>
+    <string name="route_detail_board_at">%1$s 上车</string>
+    <string name="route_detail_no_candidates">这一程还没有候选线路</string>
+    <string name="route_detail_more_lines">还可以坐别的线</string>
+    <string name="route_detail_no_realtime">暂无实时</string>
+    <string name="route_selected">已选</string>
+    <string name="route_unselected">未选</string>
+    <string name="route_detail_line_detail">看线路详情</string>
+    <string name="route_detail_walk_to">步行 %1$s 米到 %2$s</string>
+    <string name="route_detail_add_line_title">第 %1$s 程还能坐哪条线</string>
+    <string name="route_detail_add_line_hint">填线路名，例如 325、M194。保存后会去查真实站序。</string>
+    <string name="route_detail_line_name">线路名</string>
+    <string name="route_detail_save_title">收藏路线</string>
+    <string name="route_detail_save_name">名字</string>
+</resources>

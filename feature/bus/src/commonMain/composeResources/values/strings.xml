@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+
+<resources>
+    <string name="bus_home_settings">设置</string>
+    <string name="bus_home_search_hint">搜线路、车站</string>
+    <string name="bus_favorites_title">收藏</string>
+    <string name="bus_favorites_empty">在线路页点 ☆，常坐的车会出现在这里</string>
+
+    <string name="bus_station_loading">正在查车…</string>
+    <string name="bus_station_not_found">这个站暂时查不到，可能临时改道</string>
+    <string name="bus_station_icon">收藏的站</string>
+    <string name="bus_favorites_group_empty">这个分组还没有收藏</string>
+    <string name="bus_favorites_city_empty">当前城市还没有收藏</string>
+    <string name="bus_favorites_group_city_empty">这个分组在当前城市还没有收藏</string>
+    <string name="bus_favorites_show_all_cities">显示全部城市</string>
+    <string name="bus_favorites_all_cities">全部城市</string>
+    <string name="bus_favorites_current_city_only">仅本市</string>
+    <string name="bus_favorites_counted_title">%1$s（%2$d）</string>
+    <string name="bus_favorites_expand">展开收藏</string>
+    <string name="bus_favorites_collapse">收起收藏</string>
+    <string name="bus_favorites_all">全部</string>
+    <string name="bus_city_lines_title">数据源线路</string>
+    <string name="bus_city_lines_count">共 %1$s 条</string>
+
+    <string name="bus_elder_search_hint">找线路、车站</string>
+    <string name="bus_elder_favorites_title">我常坐的车</string>
+    <string name="bus_elder_favorites_empty">点一辆车，再点「收藏」，它就会放到最上面。</string>
+    <string name="bus_elder_stop_tracking">不用叫了</string>
+    <string name="bus_elder_read_aloud">读给我听</string>
+    <string name="bus_elder_stop_tracking_confirm">不再提醒这班车了吗？</string>
+    <string name="bus_elder_keep_tracking">继续提醒</string>
+    <string name="bus_elder_open_stop">看这个站的车</string>
+
+    <string name="bus_elder_arrived_title">车到站了！</string>
+    <string name="bus_elder_arrived_go">快去%1$s上车</string>
+    <string name="bus_elder_arrived_transit_code">出示乘车码</string>
+    <string name="bus_home_back_to_top">返回顶部</string>
+    <string name="bus_favorite_delete_title">删除这条收藏？</string>
+    <string name="bus_favorite_delete_body">确定删除「%1$s」这条收藏吗？</string>
+</resources>
