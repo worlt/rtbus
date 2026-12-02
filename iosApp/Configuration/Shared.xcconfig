@@ -1,0 +1,2 @@
+TRACKR_APP_GROUP = group.com.github.u5151561.trackr
+#include? "Local.xcconfig"

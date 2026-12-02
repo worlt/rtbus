@@ -1,0 +1,54 @@
+package com.trackr
+
+import android.app.Application
+import com.trackr.data.local.StorageBackend
+import com.trackr.data.repository.IRouteGroupRepository
+import com.trackr.data.repository.IScheduledReminderRepository
+import com.trackr.data.repository.ITransitRepository
+import com.trackr.di.appModules
+import com.trackr.widget.FavoritesShortcutWidgetSync
+import org.koin.android.ext.android.get
+import org.koin.android.ext.koin.androidContext
+import org.koin.core.context.GlobalContext
+import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
+
+class TrackrApp : Application() {
+
+    override fun onCreate() {
+        super.onCreate()
+
+        // 网络客户端、数据源、存储和三个仓库由 Koin 构建。startKoin 只登记定义，不建任何实例
+        startKoinOnce()
+
+        get<StorageBackend>()
+
+        // 三个仓库按原来的顺序在这里取一次（构建时读盘）
+        get<ITransitRepository>()
+        get<IScheduledReminderRepository>()
+        get<IRouteGroupRepository>()
+
+        // 收藏真变了才同步桌面快捷方式和小组件（原来在 MainActivity 里，App 不打开就不同步）
+        get<FavoritesShortcutWidgetSync>().start()
+    }
+
+    override fun onTerminate() {
+        // Android kills a real process without this callback. Emulated processes (Robolectric)
+        // do call it: release Room/DataStore and app collectors before their platform is reset,
+        // rather than waiting for the next Application.onCreate to stop the previous container.
+        try {
+            stopKoin()
+        } finally {
+            super.onTerminate()
+        }
+    }
+
+    private fun startKoinOnce() {
+        // 生产环境每个进程只会走一次；Robolectric 每个用例都新建 Application，而 Koin 的全局容器跨用例保留，先停掉旧的
+        if (GlobalContext.getOrNull() != null) stopKoin()
+        startKoin {
+            androidContext(this@TrackrApp)
+            modules(appModules)
+        }
+    }
+}

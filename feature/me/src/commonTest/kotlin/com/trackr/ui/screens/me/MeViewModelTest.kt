@@ -1,0 +1,434 @@
+package com.trackr.ui.screens.me
+
+import com.trackr.core.model.EngineMode
+import com.trackr.core.model.CustomSourceConfig
+import com.trackr.core.model.TransitApiProvider
+import com.trackr.core.model.RailMode
+import com.trackr.core.model.ThemeMode
+import com.trackr.core.model.ScheduledReminder
+import com.trackr.core.model.TransitCodeProvider
+import com.trackr.core.model.UiMode
+import com.trackr.core.testing.FakeSettingsRepository
+import com.trackr.core.testing.MainDispatcherHolder
+import com.trackr.data.repository.FakeScheduledReminderRepository
+import com.trackr.ui.platform.NotificationHealthAccess
+import com.trackr.ui.platform.NotificationHealth
+import com.trackr.ui.platform.LiveUpdateAccess
+import com.trackr.ui.platform.LiveUpdateStatus
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.runTest
+import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class MeViewModelTest {
+
+    private val main = MainDispatcherHolder()
+
+    private lateinit var settings: FakeSettingsRepository
+    private lateinit var reminders: FakeScheduledReminderRepository
+    private lateinit var notices: MeNotices
+    private lateinit var liveUpdate: FakeLiveUpdateAccess
+
+    @BeforeTest
+    fun setup() {
+        main.install()
+        settings = FakeSettingsRepository()
+        reminders = FakeScheduledReminderRepository()
+        notices = MeNotices()
+        liveUpdate = FakeLiveUpdateAccess()
+    }
+
+    @AfterTest
+    fun tearDown() {
+        main.reset()
+    }
+
+    private fun createViewModel(
+        liveUpdateAccess: LiveUpdateAccess? = liveUpdate,
+        versionName: String? = "0.0.3",
+        notificationHealthAccess: NotificationHealthAccess? = null
+    ) = MeViewModel(
+        settings = settings,
+        reminderRepository = reminders,
+        notices = notices,
+        liveUpdateAccess = liveUpdateAccess,
+        versionName = versionName,
+
+        notificationHealthAccess = notificationHealthAccess,
+        statusDispatcher = main.dispatcher
+    )
+
+    @Test
+    fun vibrationTestIsPlatformGatedAndItsReportCanBeDismissed() = runTest(main.dispatcher) {
+        val unavailable = createViewModel()
+        unavailable.onEvent(MeEvent.TestVibration)
+        testScheduler.advanceUntilIdle()
+        assertFalse(unavailable.uiState.value.canTestVibration)
+        assertNull(unavailable.uiState.value.vibrationTestResult)
+        var calls = 0
+        val access = object : NotificationHealthAccess {
+            override val supportsVibrationTest = true
+            override fun status() = NotificationHealth()
+            override fun openAlertChannelSettings() = Unit
+            override fun testVibration(): String {
+                calls++
+                return "请求结果：SWITCH_OFF"
+            }
+        }
+        val viewModel = createViewModel(notificationHealthAccess = access)
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.canTestVibration)
+        viewModel.onEvent(MeEvent.TestVibration)
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, calls)
+        assertEquals("请求结果：SWITCH_OFF", viewModel.uiState.value.vibrationTestResult)
+        viewModel.onEvent(MeEvent.DismissVibrationTest)
+        testScheduler.advanceUntilIdle()
+        assertNull(viewModel.uiState.value.vibrationTestResult)
+    }
+
+    @Test
+    fun arrivalTestUsesArrivalCapabilityAndCanDismissItsReport() = runTest(main.dispatcher) {
+        val unavailable = createViewModel()
+        unavailable.onEvent(MeEvent.TestArrivalAlert)
+        testScheduler.advanceUntilIdle()
+        assertFalse(unavailable.uiState.value.canTestArrival)
+        assertNull(unavailable.uiState.value.vibrationTestResult)
+        var arrivalCalls = 0
+        val access = object : NotificationHealthAccess {
+            override val supportsArrivalTest = true
+            override fun status() = NotificationHealth()
+            override fun openAlertChannelSettings() = Unit
+            override fun testVibration(): String = error("must not replace arrival test with raw vibration")
+            override fun testArrivalAlert(): String { arrivalCalls++; return "到站链结果" }
+        }
+        val viewModel = createViewModel(notificationHealthAccess = access)
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.canTestArrival)
+        viewModel.onEvent(MeEvent.TestArrivalAlert)
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, arrivalCalls)
+        assertEquals("到站链结果", viewModel.uiState.value.vibrationTestResult)
+        viewModel.onEvent(MeEvent.DismissVibrationTest)
+        testScheduler.advanceUntilIdle()
+        assertNull(viewModel.uiState.value.vibrationTestResult)
+    }
+
+    @Test
+    fun initialState_reflectsRepositories() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        val state = viewModel.uiState.value
+
+        assertEquals(EngineMode.CUSTOM, state.engineMode)
+        assertEquals(TransitCodeProvider.ASK_ALWAYS, state.preferredTransitCode)
+        assertEquals(2, state.alertThresholdStops)
+        assertTrue(state.reminders.isEmpty())
+        assertNull(state.remindersSubtitle)
+        assertTrue(state.isLiveNotificationEnabled)
+        assertTrue(state.showOnLockScreen)
+        // 首页「乘车码」按钮默认显示
+        assertTrue(state.showTransitCodeButton)
+        assertEquals("0.0.3", state.versionName)
+        // 没存过界面模式 = 标准版，开关关着
+        assertFalse(state.elderMode)
+    }
+
+    @Test
+    fun elderSwitch_writesUiMode_andStateFollows() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+
+        viewModel.onEvent(MeEvent.SetElderMode(true))
+        testScheduler.advanceUntilIdle()
+        assertEquals(UiMode.Elder, settings.uiMode.value)
+        assertTrue(viewModel.uiState.value.elderMode)
+
+        viewModel.onEvent(MeEvent.SetElderMode(false))
+        testScheduler.advanceUntilIdle()
+        assertEquals(UiMode.Standard, settings.uiMode.value)
+        assertFalse(viewModel.uiState.value.elderMode)
+    }
+
+    @Test
+    fun railMode_defaultsToHorizontal_andFollowsSetting() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        assertEquals(RailMode.Horizontal, viewModel.uiState.value.railMode)
+
+        viewModel.onEvent(MeEvent.SetRailMode(RailMode.Vertical))
+        testScheduler.advanceUntilIdle()
+        assertEquals(RailMode.Vertical, settings.railMode.value)
+        assertEquals(RailMode.Vertical, viewModel.uiState.value.railMode)
+
+        viewModel.onEvent(MeEvent.SetRailMode(RailMode.Horizontal))
+        testScheduler.advanceUntilIdle()
+        assertEquals(RailMode.Horizontal, viewModel.uiState.value.railMode)
+    }
+
+    @Test
+    fun themeMode_readsSavedChoice_andFollowsChanges() = runTest(main.dispatcher) {
+        settings.setThemeMode(ThemeMode.Dark)
+        val viewModel = createViewModel()
+        assertEquals(ThemeMode.Dark, viewModel.uiState.value.themeMode)
+
+        for (mode in listOf(ThemeMode.Light, ThemeMode.System, ThemeMode.Dark)) {
+            viewModel.onEvent(MeEvent.SetThemeMode(mode))
+            testScheduler.advanceUntilIdle()
+            assertEquals(mode, settings.themeMode.value)
+            assertEquals(mode, viewModel.uiState.value.themeMode)
+        }
+    }
+
+    @Test
+    fun elderMode_setElsewhere_showsOn() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        // 比如字号提示里点了「打开长辈版」
+        settings.setUiMode(UiMode.Elder)
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.elderMode)
+    }
+
+    @Test
+    fun dataSourceConfiguration_isSavedAndStateFollows() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        val config = CustomSourceConfig("https://api.example.test/rtbus", "my-token", TransitApiProvider.RTBUS_COMPAT)
+
+        viewModel.onEvent(MeEvent.SetCustomSource(config))
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(config, settings.customSource.value)
+        assertEquals(config, viewModel.uiState.value.customSource)
+        assertEquals(EngineMode.CUSTOM, viewModel.uiState.value.engineMode)
+    }
+
+    @Test
+    fun transitCode_updatesRepository() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+
+        viewModel.onEvent(MeEvent.SetTransitCode(TransitCodeProvider.ALIPAY))
+        testScheduler.advanceUntilIdle()
+        assertEquals(TransitCodeProvider.ALIPAY, settings.preferredTransitCodeProvider.value)
+        assertEquals(TransitCodeProvider.ALIPAY, viewModel.uiState.value.preferredTransitCode)
+
+        viewModel.onEvent(MeEvent.SetTransitCode(TransitCodeProvider.UNIONPAY))
+        testScheduler.advanceUntilIdle()
+        assertEquals(TransitCodeProvider.UNIONPAY, viewModel.uiState.value.preferredTransitCode)
+    }
+
+    @Test
+    fun transitCodeButton_switchWritesSetting_andStateFollows() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        // 默认显示
+        assertTrue(viewModel.uiState.value.showTransitCodeButton)
+
+        viewModel.onEvent(MeEvent.SetShowTransitCodeButton(false))
+        testScheduler.advanceUntilIdle()
+        assertFalse(settings.showTransitCodeButton.value)
+        assertFalse(viewModel.uiState.value.showTransitCodeButton)
+
+        viewModel.onEvent(MeEvent.SetShowTransitCodeButton(true))
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.showTransitCodeButton)
+    }
+
+    @Test
+    fun voiceAndVibrationSwitchesCanBeUsedIndependently() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        testScheduler.runCurrent()
+        assertTrue(viewModel.uiState.value.vibrationAlerts)
+        assertFalse(viewModel.uiState.value.voiceAlerts)
+        for (voice in listOf(false, true)) for (vibration in listOf(false, true)) {
+            viewModel.onEvent(MeEvent.SetVoiceAlerts(voice))
+            viewModel.onEvent(MeEvent.SetVibrationAlerts(vibration))
+            testScheduler.runCurrent()
+            assertEquals(voice, settings.voiceAlerts.value)
+            assertEquals(vibration, settings.vibrationAlerts.value)
+            assertEquals(voice, viewModel.uiState.value.voiceAlerts)
+            assertEquals(vibration, viewModel.uiState.value.vibrationAlerts)
+        }
+    }
+
+    @Test
+    fun voiceAlerts_switchWritesSetting_andDefaultsOff() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        testScheduler.runCurrent()
+        assertFalse(viewModel.uiState.value.voiceAlerts)
+
+        viewModel.onEvent(MeEvent.SetVoiceAlerts(true))
+        testScheduler.runCurrent()
+        assertTrue(settings.voiceAlerts.value)
+        assertTrue(viewModel.uiState.value.voiceAlerts)
+    }
+
+    @Test
+    fun alertThreshold_isGlobalSetting_choicesOneToThree() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        assertEquals(listOf(1, 2, 3), ALERT_THRESHOLD_CHOICES)
+
+        viewModel.onEvent(MeEvent.SetAlertThresholdStops(3))
+        testScheduler.advanceUntilIdle()
+        assertEquals(3, settings.alertThresholdStops.value)
+        assertEquals(3, viewModel.uiState.value.alertThresholdStops)
+
+        viewModel.onEvent(MeEvent.SetAlertThresholdStops(1))
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, viewModel.uiState.value.alertThresholdStops)
+    }
+
+    @Test
+    fun reminders_rowShowsEarliestEnabled_andToggleWritesRepository() = runTest(main.dispatcher) {
+        reminders.saveReminder(reminder("late", hour = 18, minute = 30, lineName = "20路"))
+        reminders.saveReminder(reminder("early", hour = 7, minute = 50, lineName = "325"))
+        val viewModel = createViewModel()
+        testScheduler.advanceUntilIdle()
+
+        assertEquals(2, viewModel.uiState.value.reminders.size)
+        assertEquals("工作日 07:50 · 325", viewModel.uiState.value.remindersSubtitle)
+
+        // 关掉早的那条：副标题换成下一条开着的
+        viewModel.onEvent(MeEvent.ToggleReminder("early", false))
+        testScheduler.advanceUntilIdle()
+        assertFalse(reminders.getReminderById("early")!!.enabled)
+        assertEquals("工作日 18:30 · 20路", viewModel.uiState.value.remindersSubtitle)
+
+        viewModel.onEvent(MeEvent.ToggleReminder("late", false))
+        testScheduler.advanceUntilIdle()
+        assertEquals("2 个都关着", viewModel.uiState.value.remindersSubtitle)
+    }
+
+    @Test
+    fun liveNotification_andLockScreen_toggle() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+
+        viewModel.onEvent(MeEvent.SetShowOnLockScreen(false))
+        testScheduler.advanceUntilIdle()
+        assertFalse(settings.showOnLockScreen.value)
+        assertFalse(viewModel.uiState.value.showOnLockScreen)
+
+        viewModel.onEvent(MeEvent.SetLiveNotificationEnabled(false))
+        testScheduler.advanceUntilIdle()
+        assertFalse(settings.isLiveNotificationEnabled.value)
+        assertFalse(viewModel.uiState.value.isLiveNotificationEnabled)
+
+        viewModel.onEvent(MeEvent.SetLiveNotificationEnabled(true))
+        viewModel.onEvent(MeEvent.SetShowOnLockScreen(true))
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.isLiveNotificationEnabled)
+        assertTrue(viewModel.uiState.value.showOnLockScreen)
+    }
+
+    @Test
+    fun liveUpdateRow_hiddenWhenLiveNotificationOff_orNoPlatformSupport() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        assertEquals(0, liveUpdate.statusReads) // 组合新页面不触发任何厂商查询
+        viewModel.onScreenResumed()
+        assertEquals(0, liveUpdate.statusReads) // 请求已排队，调用者不等待系统服务
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, liveUpdate.statusReads)
+        assertEquals(LiveUpdateStatus(supported = true, allowed = false), viewModel.uiState.value.liveUpdate)
+
+        // 和原来一样：实时通知关着时不显示胶囊权限
+        viewModel.onEvent(MeEvent.SetLiveNotificationEnabled(false))
+        testScheduler.advanceUntilIdle()
+        assertNull(viewModel.uiState.value.liveUpdate)
+
+        // iOS：没有这项
+        val ios = createViewModel(liveUpdateAccess = null)
+        testScheduler.advanceUntilIdle()
+        assertNull(ios.uiState.value.liveUpdate)
+    }
+
+    @Test
+    fun nativeHealthFlow_staysAuthoritativeAcrossResume() = runTest(main.dispatcher) {
+        val native = object : NotificationHealthAccess {
+            override val changes = kotlinx.coroutines.flow.MutableStateFlow(NotificationHealth(notificationsEnabled = false))
+            override fun status(): NotificationHealth = error("有原生状态流时不应重复查询")
+            override fun openAlertChannelSettings() = Unit
+        }
+        val vm = createViewModel(notificationHealthAccess = native)
+        vm.onScreenResumed()
+        testScheduler.advanceUntilIdle()
+        assertEquals(native.changes.value, vm.uiState.value.notificationHealth)
+        native.changes.value = NotificationHealth()
+        testScheduler.advanceUntilIdle()
+        assertNull(vm.uiState.value.notificationHealth)
+    }
+
+    @Test
+    fun liveUpdate_openSettings_andRecheckOnResume() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        testScheduler.advanceUntilIdle()
+
+        viewModel.onEvent(MeEvent.OpenLiveUpdateSettings)
+        assertEquals(1, liveUpdate.openCount)
+
+        // 用户在系统设置里开了，回到前台重查
+        liveUpdate.current = LiveUpdateStatus(supported = true, allowed = true)
+        viewModel.onScreenResumed()
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.liveUpdate!!.allowed)
+    }
+
+    @Test
+    fun noticesFromChildPages_showOnceThenConsumed() = runTest(main.dispatcher) {
+        val viewModel = createViewModel()
+        notices.post("提醒已保存：工作日 07:50 · 325")
+        testScheduler.advanceUntilIdle()
+
+        val message = viewModel.uiState.value.userMessages.single()
+        assertEquals("提醒已保存：工作日 07:50 · 325", message.text)
+
+        viewModel.onEvent(MeEvent.MessageShown(message.id))
+        testScheduler.advanceUntilIdle()
+        assertTrue(viewModel.uiState.value.userMessages.isEmpty())
+    }
+
+    @Test
+    fun reminderTexts_shortForms() {
+        assertEquals("仅一次", shortRepeatText(emptySet()))
+        assertEquals("工作日", shortRepeatText(setOf(1, 2, 3, 4, 5)))
+        assertEquals("每天", shortRepeatText((1..7).toSet()))
+        assertEquals("周末", shortRepeatText(setOf(6, 7)))
+        assertEquals("周一、三", shortRepeatText(setOf(3, 1)))
+        assertEquals("工作日 07:05 · 325", reminderSummary(reminder("a", hour = 7, minute = 5, lineName = "325")))
+    }
+
+    private fun reminder(id: String, hour: Int, minute: Int, lineName: String) = ScheduledReminder(
+        id = id,
+        hour = hour,
+        minute = minute,
+        cityId = "034",
+        cityName = "上海",
+        lineId = "line_$id",
+        lineName = lineName,
+        direction = 0,
+        endStopName = "人民广场",
+        targetStopId = "stop_05",
+        targetStopName = "南京东路",
+        targetOrder = 5
+    )
+}
+
+/** 状态栏胶囊的 Fake：默认小米、没开权限 */
+class FakeLiveUpdateAccess(
+    var current: LiveUpdateStatus = LiveUpdateStatus(supported = true, allowed = false)
+) : LiveUpdateAccess {
+    var openCount: Int = 0
+        private set
+
+    var statusReads = 0
+        private set
+
+    override fun status(): LiveUpdateStatus {
+        statusReads++
+        return current
+    }
+
+    override fun openSettings() {
+        openCount++
+    }
+}

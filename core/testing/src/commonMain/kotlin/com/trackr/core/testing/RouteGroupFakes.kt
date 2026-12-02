@@ -1,0 +1,114 @@
+package com.trackr.core.testing
+
+import com.trackr.core.data.local.FavoritesSnapshot
+import com.trackr.core.data.local.FavoritesStore
+import com.trackr.core.data.local.FavoritesWrite
+import com.trackr.core.data.repository.DefaultFavoritesRepository
+import com.trackr.core.model.CandidateLine
+import com.trackr.core.model.FavoriteGroup
+import com.trackr.core.model.GroupCategory
+import com.trackr.core.model.TransitGroup
+import com.trackr.data.repository.IRouteGroupRepository
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.flow.StateFlow
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.EmptyCoroutineContext
+import kotlin.coroutines.startCoroutine
+
+/**
+ * [FavoritesStore] 的内存实现：按 [FavoritesWrite] 的约定合并（null 的部分不动、给了的整份替换、[FavoritesWrite.itemUpdates] 按 key 改或补）。
+ * [writes] 记下每次写入。
+ */
+class InMemoryFavoritesStore(initial: FavoritesSnapshot = FavoritesSnapshot()) : FavoritesStore {
+    var snapshot: FavoritesSnapshot = initial
+        private set
+
+    val writes: MutableList<FavoritesWrite> = mutableListOf()
+
+    override suspend fun load(): FavoritesSnapshot = snapshot
+
+    override suspend fun write(change: FavoritesWrite) {
+        writes += change
+        var items = change.items ?: snapshot.items
+        if (change.itemUpdates.isNotEmpty()) {
+            val merged = items.orEmpty().toMutableList()
+            for (update in change.itemUpdates) {
+                val index = merged.indexOfFirst { it.key == update.key }
+                if (index >= 0) merged[index] = update else merged += update
+            }
+            items = merged
+        }
+        snapshot = FavoritesSnapshot(
+            stops = change.stops ?: snapshot.stops,
+            routes = change.routes ?: snapshot.routes,
+            groups = change.groups ?: snapshot.groups,
+            items = items,
+            groupsInitialized = snapshot.groupsInitialized || change.markGroupsInitialized,
+            stations = change.stations ?: snapshot.stations
+        )
+    }
+}
+
+/**
+ * [IRouteGroupRepository] 的内存实现，逻辑全部转调真实的 [DefaultFavoritesRepository]（和 :androidApp 的
+ * RouteGroupRepository 一样），所以默认分组 commute / home、删分组清 customGroupId、saveOrConvertTemporaryGroup、
+ * addCandidateLineToLeg 等行为和应用里一致。
+ *
+ * 和 RouteGroupRepository(store, ioDispatcher) 一样：构造时在调用线程上读一次存储，之后的改动走 [ioDispatcher]
+ * （测试传 `MainDispatcherHolder.dispatcher`，改动要推进调度器才落地，和原测试一样）。
+ */
+class InMemoryRouteGroupRepository(
+    ioDispatcher: CoroutineDispatcher,
+    val store: InMemoryFavoritesStore = InMemoryFavoritesStore()
+) : IRouteGroupRepository {
+
+    val favorites: DefaultFavoritesRepository = runInline {
+        DefaultFavoritesRepository.create(store, ioDispatcher, loadContext = EmptyCoroutineContext)
+    }
+
+    override val groups: StateFlow<List<TransitGroup>> get() = favorites.routes
+
+    override val favoriteGroups: StateFlow<List<FavoriteGroup>> get() = favorites.favoriteGroups
+
+    override suspend fun addGroup(group: TransitGroup) = favorites.saveRoute(group)
+
+    override suspend fun updateGroup(group: TransitGroup) = favorites.updateRoute(group)
+
+    override suspend fun deleteGroup(groupId: String) = favorites.removeRoute(groupId)
+
+    override suspend fun saveOrConvertTemporaryGroup(
+        groupId: String,
+        newName: String?,
+        newCategory: GroupCategory?,
+        customGroupId: String?
+    ) = favorites.saveOrConvertTemporaryRoute(groupId, newName, newCategory, customGroupId)
+
+    override suspend fun reorderGroups(groupOrderIds: List<String>) = favorites.reorderRoutes(groupOrderIds)
+
+    override fun getGroupById(groupId: String): TransitGroup? = favorites.getRoute(groupId)
+
+    override suspend fun createFavoriteGroup(name: String): FavoriteGroup = favorites.createGroup(name)
+
+    override suspend fun renameFavoriteGroup(groupId: String, newName: String) = favorites.renameGroup(groupId, newName)
+
+    override suspend fun deleteFavoriteGroup(groupId: String) = favorites.deleteGroup(groupId)
+
+    override suspend fun reorderFavoriteGroups(groupIds: List<String>) = favorites.reorderGroups(groupIds)
+
+    override suspend fun addCandidateLineToLeg(groupId: String, legIndex: Int, candidateLine: CandidateLine) =
+        favorites.addCandidateLineToLeg(groupId, legIndex, candidateLine)
+
+    private companion object {
+        /**
+         * 在调用线程上把 [block] 跑完（内存存储不会挂起，读盘又在 EmptyCoroutineContext 上），
+         * 代替 commonMain 里没有的 runBlocking；万一挂起了直接报错，不会悄悄拿到半成品。
+         */
+        fun <T> runInline(block: suspend () -> T): T {
+            var outcome: Result<T>? = null
+            block.startCoroutine(Continuation(EmptyCoroutineContext) { outcome = it })
+            return checkNotNull(outcome) { "InMemoryRouteGroupRepository: 建仓库时挂起了" }.getOrThrow()
+        }
+    }
+}
+
+/** 收藏页一次性数据修复的版本号，存在内存里 */

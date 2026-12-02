@@ -1,0 +1,3 @@
+// Copy to Local.xcconfig. Never commit credentials or a personal team identifier.
+DEVELOPMENT_TEAM =
+TRACKR_APP_GROUP = group.com.github.u5151561.trackr
